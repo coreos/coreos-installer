@@ -8,6 +8,8 @@ nav_order: 8
 
 Major changes:
 
+- install: Add support for MBR partition tables to `--save-partindex`
+
 Minor changes:
 
 - rootmap: Also emit kargs for /boot backing devices (OCPBUGS-142835)
