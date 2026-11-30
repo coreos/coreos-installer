@@ -256,8 +256,14 @@ fn get_luks_kargs(root: &Mount, device: &Path) -> Result<Vec<String>> {
 fn crypttab_device_has_netdev(root: &Mount, dmname: &str) -> Result<bool> {
     let crypttab_path = root.mountpoint().join("etc/crypttab");
 
-    let crypttab = std::fs::read_to_string(&crypttab_path)
-        .with_context(|| format!("opening {}", crypttab_path.display()))?;
+    let crypttab = match std::fs::read_to_string(&crypttab_path) {
+        Ok(s) => s,
+        // No crypttab at all (common on default images) — same as "not listed": no _netdev.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(e).with_context(|| format!("opening {}", crypttab_path.display()));
+        }
+    };
     for line in crypttab.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
