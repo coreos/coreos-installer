@@ -116,9 +116,22 @@ fn append_boot_backing_kargs(
     let boot_device = PathBuf::from(boot_mount.device());
     let mut boot_backing = get_blkdev_deps_recursing(&boot_device)?;
     boot_backing.push(boot_device);
+    append_boot_backing_kargs_with(boot_backing, kargs, |dev| device_to_kargs(rootfs, dev))
+}
+
+/// Walk backing devices and merge their kargs. `to_kargs` is injected so tests can stub
+/// lookups without real disks / lsblk / mdadm.
+fn append_boot_backing_kargs_with<F>(
+    backing_devices: Vec<PathBuf>,
+    kargs: &mut Vec<String>,
+    mut to_kargs: F,
+) -> Result<()>
+where
+    F: FnMut(PathBuf) -> Result<Option<Vec<String>>>,
+{
     let mut boot_device_kargs = Vec::new();
-    for backing_device in boot_backing {
-        if let Some(dev_kargs) = device_to_kargs(rootfs, backing_device)? {
+    for backing_device in backing_devices {
+        if let Some(dev_kargs) = to_kargs(backing_device)? {
             boot_device_kargs.push(dev_kargs);
         }
     }
@@ -493,16 +506,22 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_boot_backing_kargs_adds_boot_raid_and_dedupes() {
-        // Same merge path append_boot_backing_kargs uses after device lookups.
+    fn test_append_boot_backing_kargs_with_stubbed_lookup() {
+        // Exercises the boot-walk path with a fake device→kargs lookup (no lsblk/mdadm).
         let mut kargs = vec!["rd.md.uuid=root-uuid".into()];
-        merge_boot_backing_kargs(
-            &mut kargs,
-            vec![
-                kargs_for_raid_uuid("root-uuid"), // already present from root
-                kargs_for_raid_uuid("boot-uuid"),
-            ],
-        );
+        let devices = vec![
+            PathBuf::from("/dev/md-shared"),
+            PathBuf::from("/dev/md-boot"),
+            PathBuf::from("/dev/sda"),
+        ];
+        append_boot_backing_kargs_with(devices, &mut kargs, |dev| {
+            Ok(match dev.to_str() {
+                Some("/dev/md-shared") => Some(kargs_for_raid_uuid("root-uuid")),
+                Some("/dev/md-boot") => Some(kargs_for_raid_uuid("boot-uuid")),
+                _ => None, // plain disk
+            })
+        })
+        .unwrap();
         assert_eq!(
             kargs,
             vec![
@@ -513,16 +532,22 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_boot_backing_kargs_mixed_device_types() {
+    fn test_append_boot_backing_kargs_with_mixed_device_types() {
         let mut kargs = vec!["rd.md.uuid=root-uuid".into()];
-        merge_boot_backing_kargs(
-            &mut kargs,
-            vec![
-                kargs_for_raid_uuid("boot-uuid"),
-                kargs_for_luks("luks-u", "boot", false),
-                kargs_for_multipath_wwid("wwid-boot"),
-            ],
-        );
+        let devices = vec![
+            PathBuf::from("/dev/md-boot"),
+            PathBuf::from("/dev/mapper/boot"),
+            PathBuf::from("/dev/mapper/mpatha"),
+        ];
+        append_boot_backing_kargs_with(devices, &mut kargs, |dev| {
+            Ok(match dev.to_str() {
+                Some("/dev/md-boot") => Some(kargs_for_raid_uuid("boot-uuid")),
+                Some("/dev/mapper/boot") => Some(kargs_for_luks("luks-u", "boot", false)),
+                Some("/dev/mapper/mpatha") => Some(kargs_for_multipath_wwid("wwid-boot")),
+                _ => None,
+            })
+        })
+        .unwrap();
         assert_eq!(
             kargs,
             vec![
@@ -530,6 +555,25 @@ mod tests {
                 "rd.md.uuid=boot-uuid".to_string(),
                 "rd.luks.name=luks-u=boot".to_string(),
                 "mpath.wwid=wwid-boot".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_merge_boot_backing_kargs_adds_boot_raid_and_dedupes() {
+        let mut kargs = vec!["rd.md.uuid=root-uuid".into()];
+        merge_boot_backing_kargs(
+            &mut kargs,
+            vec![
+                kargs_for_raid_uuid("root-uuid"),
+                kargs_for_raid_uuid("boot-uuid"),
+            ],
+        );
+        assert_eq!(
+            kargs,
+            vec![
+                "rd.md.uuid=root-uuid".to_string(),
+                "rd.md.uuid=boot-uuid".to_string(),
             ]
         );
     }
