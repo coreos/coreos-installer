@@ -101,3 +101,7 @@ opt-level = 3
 # a ~2x improvement.
 [profile.dev.package.lzma-sys]
 opt-level = 3
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
