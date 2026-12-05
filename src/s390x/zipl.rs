@@ -20,7 +20,7 @@ use crate::{runcmd, runcmd_output};
 use anyhow::{anyhow, bail, Context, Result};
 use lazy_static::lazy_static;
 use nix::mount::MsFlags;
-use regex::Regex;
+use regex_lite::Regex;
 use std::fs::{read_dir, DirEntry, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};

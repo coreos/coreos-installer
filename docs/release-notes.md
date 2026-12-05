@@ -13,6 +13,7 @@ Minor changes:
 Internal changes:
 
 Packaging changes:
+- Use `regex-lite` instead of `regex`
 
 ## coreos-installer 0.27.0 (2026-09-30)
 

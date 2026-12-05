@@ -16,7 +16,7 @@
 
 use anyhow::{bail, Context, Error, Result};
 use lazy_static::lazy_static;
-use regex::Regex;
+use regex_lite::Regex;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use std::fmt;
 use std::str::FromStr;
