@@ -15,7 +15,7 @@
 use anyhow::{bail, Context, Result};
 use nix::mount;
 #[cfg(not(target_arch = "s390x"))]
-use regex::{Captures, Regex};
+use regex_lite::{Captures, Regex};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, Permissions};

@@ -16,7 +16,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use lazy_static::lazy_static;
-use regex::Regex;
+use regex_lite::Regex;
 use std::fs::read_dir;
 use std::path::{Component, Path, PathBuf};
 
