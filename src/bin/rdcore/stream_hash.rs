@@ -14,7 +14,7 @@
 
 use anyhow::{bail, Context, Result};
 use openssl::sha;
-use regex::Regex;
+use regex_lite::Regex;
 use std::fs::OpenOptions;
 use std::io::{self, stdin, stdout, BufRead, BufReader, Read, Write};
 
