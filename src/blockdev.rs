@@ -15,6 +15,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use gptman::{GPTPartitionEntry, GPT};
 use lazy_static::lazy_static;
+use mbrman::{MBRPartitionEntry, MBR};
 use nix::sys::stat::{major, minor};
 use nix::{errno::Errno, mount, sched};
 use regex_lite::Regex;
@@ -33,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread::sleep;
 use std::time::Duration;
-use uuid::Uuid;
+use uuid::{uuid, Uuid};
 
 use crate::cmdline::PartitionFilter;
 use crate::util::*;
@@ -539,6 +540,78 @@ pub struct SavedPartitions {
     partitions: Vec<(u32, GPTPartitionEntry)>,
 }
 
+// MBR partition type codes don't map exactly to GPT partition type GUIDs.
+// Translate the codes that are meaningful to us and fall back to the generic
+// Linux filesystem GUID for anything else; Linux ignores partition type GUIDs
+// in any case.
+//
+// https://en.wikipedia.org/wiki/GUID_Partition_Table#Partition_type_GUIDs
+// https://en.wikipedia.org/wiki/Microsoft_basic_data_partition
+// https://tldp.org/HOWTO/Partition-Mass-Storage-Definitions-Naming-HOWTO/x190.html
+fn mbr_type_to_gpt_type_guid(sys: u8) -> Uuid {
+    match sys {
+        // FAT12, FAT16, FAT32 and their hidden variants, and NTFS/exFAT
+        0x01 | 0x04 | 0x06 | 0x07 | 0x0b | 0x0c | 0x0e | 0x11 | 0x14 | 0x16 | 0x1b | 0x1c
+        | 0x1e => {
+            // Microsoft basic data partition
+            uuid!("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7")
+        }
+        // Linux swap
+        0x82 => uuid!("0657FD6D-A4AB-43C4-84E5-0933C84B4F4F"),
+        // Linux filesystem data
+        0x83 => uuid!("0FC63DAF-8483-4772-8E79-3D69D8477DE4"),
+        // Linux LVM
+        0x8e => uuid!("E6D6D379-F507-44C2-A23C-238F2A3DF928"),
+        // EFI system partition
+        0xef => uuid!("C12A7328-F81F-11D2-BA4B-00A0C93EC93B"),
+        // Linux RAID
+        0xfd => uuid!("A19D880F-05FC-4D3B-A006-743F0F84911E"),
+        // Linux filesystem data
+        _ => uuid!("0FC63DAF-8483-4772-8E79-3D69D8477DE4"),
+    }
+}
+
+fn translate_mbr_partition_entry_to_gpt(mbr_partition: &MBRPartitionEntry) -> GPTPartitionEntry {
+    // MBR has no partition labels.  The MBR bootable flag has no GPT
+    // equivalent, so it isn't preserved.
+    GPTPartitionEntry {
+        partition_name: "".into(),
+        partition_type_guid: mbr_type_to_gpt_type_guid(mbr_partition.sys).to_bytes_le(),
+        unique_partition_guid: Uuid::new_v4().to_bytes_le(),
+        starting_lba: u64::from(mbr_partition.starting_lba),
+        ending_lba: u64::from(mbr_partition.starting_lba) + u64::from(mbr_partition.sectors) - 1,
+        attribute_bits: 0,
+    }
+}
+
+fn translate_mbr_partition_table_to_gpt(mbr: &MBR) -> Result<Vec<(u32, GPTPartitionEntry)>> {
+    let mut partitions = Vec::new();
+    for (i, p) in mbr.iter() {
+        // A protective MBR is not a real partition table: its single 0xee
+        // entry spans the whole disk.  We only get here when no usable GPT
+        // was found, so there's nothing to save.
+        if p.sys == 0xee {
+            bail!("disk has a GPT protective MBR but no usable GPT");
+        }
+        // The extended partition entry is only a container for the logical
+        // partitions, which iter() yields separately with indices starting at
+        // 5, so it has no GPT equivalent.
+        if p.is_extended() {
+            continue;
+        }
+        // Skip unused entries and entries with no sectors, which don't
+        // describe a real partition.
+        if !p.is_used() || p.sectors == 0 {
+            continue;
+        }
+        partitions.push((
+            u32::try_from(i).context("converting partition index to u32")?,
+            translate_mbr_partition_entry_to_gpt(p),
+        ));
+    }
+    Ok(partitions)
+}
+
 impl SavedPartitions {
     /// Create a SavedPartitions for a block device with a sector size.
     pub fn new_from_disk(disk: &mut File, filters: &[PartitionFilter]) -> Result<Self> {
@@ -586,39 +659,50 @@ impl SavedPartitions {
             });
         }
 
-        // read GPT
-        let gpt = match GPT::find_from(disk) {
-            Ok(gpt) => gpt,
+        // Read the partition table, translating MBR entries to GPT entries.
+        // MBR partitions have no labels, so label filters can't match them.
+        let mut match_labels = true;
+        let partitions = match GPT::find_from(disk) {
+            Ok(gpt) => {
+                // cross-check GPT sector size
+                Self::verify_gpt_sector_size(&gpt, sector_size)?;
+                gpt.iter().map(|(i, p)| (i, p.clone())).collect()
+            }
             Err(gptman::Error::InvalidSignature) => {
-                // ensure no indexes are listed to be saved from a MBR disk
-                // we don't need to check for labels since MBR does not support them
-                if filters
+                // No GPT; look for an MBR.  MBR partitions have no labels,
+                // so only index filters can match them.
+                if !filters
                     .iter()
                     .any(|f| matches!(f, PartitionFilter::Index(_, _)))
-                    && disk_has_mbr(disk).context("checking if disk has an MBR")?
+                    || !disk_has_mbr(disk).context("checking if disk has an MBR")?
                 {
-                    bail!("saving partitions from an MBR disk is not yet supported");
+                    // no partitions on this disk that could match
+                    return Ok(Self {
+                        sector_size,
+                        partitions: Vec::new(),
+                    });
                 }
+                let mbr = MBR::read_from(
+                    disk,
+                    u32::try_from(sector_size).context("converting sector size to u32")?,
+                )
+                .context("reading MBR partition table")?;
 
-                // no GPT on this disk, so no partitions to save
-                return Ok(Self {
-                    sector_size,
-                    partitions: Vec::new(),
-                });
+                // cross-check MBR sector size
+                Self::verify_mbr_sector_size(&mbr, sector_size)?;
+
+                match_labels = false;
+                translate_mbr_partition_table_to_gpt(&mbr)?
             }
             Err(e) => return Err(e).context("reading partition table"),
         };
 
-        // cross-check GPT sector size
-        Self::verify_gpt_sector_size(&gpt, sector_size)?;
-
         // save partitions accepted by filters
-        let mut partitions = Vec::new();
-        for (i, p) in gpt.iter() {
-            if Self::matches_filters(i, p, filters) {
-                partitions.push((i, p.clone()));
-            }
-        }
+        let partitions: Vec<(u32, GPTPartitionEntry)> = partitions
+            .into_iter()
+            .filter(|(i, p)| Self::matches_filters(*i, p, filters, match_labels))
+            .collect();
+
         let result = Self {
             sector_size,
             partitions,
@@ -674,7 +758,23 @@ impl SavedPartitions {
         Ok(())
     }
 
-    fn matches_filters(i: u32, p: &GPTPartitionEntry, filters: &[PartitionFilter]) -> bool {
+    fn verify_mbr_sector_size(mbr: &MBR, sector_size: u64) -> Result<()> {
+        if u64::from(mbr.sector_size) != sector_size {
+            bail!(
+                "MBR sector size {} doesn't match expected {}",
+                mbr.sector_size,
+                sector_size
+            );
+        }
+        Ok(())
+    }
+
+    fn matches_filters(
+        i: u32,
+        p: &GPTPartitionEntry,
+        filters: &[PartitionFilter],
+        match_labels: bool,
+    ) -> bool {
         use PartitionFilter::*;
         if !p.is_used() {
             return false;
@@ -683,7 +783,7 @@ impl SavedPartitions {
             Index(Some(first), _) if first.get() > i => false,
             Index(_, Some(last)) if last.get() < i => false,
             Index(_, _) => true,
-            Label(glob) if glob.matches(p.partition_name.as_str()) => true,
+            Label(glob) if match_labels && glob.matches(p.partition_name.as_str()) => true,
             _ => false,
         })
     }
@@ -700,6 +800,16 @@ impl SavedPartitions {
 
         // add partitions
         for (i, p) in &self.partitions {
+            // gptman panics on an index past the entry array, which an MBR's
+            // EBR chain can produce.  Fail normally instead; the dry run in
+            // new() surfaces this before the real disk is touched.
+            if *i > gpt.header.number_of_partition_entries {
+                bail!(
+                    "partition {} doesn't fit in a GPT with {} entries",
+                    i,
+                    gpt.header.number_of_partition_entries
+                );
+            }
             gpt[*i] = p.clone();
         }
 
@@ -1676,26 +1786,6 @@ mod tests {
             "incorrect error: {err:#}"
         );
 
-        // test trying to save partitions from a MBR disk
-        let mut disk = make_unformatted_disk();
-        gptman::GPT::write_protective_mbr_into(&mut disk, 512).unwrap();
-        // label only
-        SavedPartitions::new(&mut disk, 512, &[label("*i*")]).unwrap();
-        // index only
-        assert_eq!(
-            SavedPartitions::new(&mut disk, 512, &[Index(index(1), index(1))])
-                .unwrap_err()
-                .to_string(),
-            "saving partitions from an MBR disk is not yet supported"
-        );
-        // label and index
-        assert_eq!(
-            SavedPartitions::new(&mut disk, 512, &[Index(index(1), index(1)), label("*i*")])
-                .unwrap_err()
-                .to_string(),
-            "saving partitions from an MBR disk is not yet supported"
-        );
-
         // test sector size mismatch
         let saved = SavedPartitions::new_from_file(&mut base, 512, &[label("*i*")]).unwrap();
         let mut image_4096 = make_disk(4096, &image_parts);
@@ -1823,6 +1913,233 @@ mod tests {
             guid[i % guid.len()] ^= *b;
         }
         guid
+    }
+
+    #[test]
+    fn test_saved_partitions_mbr() {
+        use mbrman::{LogicalPartition, CHS};
+        use PartitionFilter::*;
+
+        let index = |i| Some(NonZeroU32::new(i).unwrap());
+        let label = |l| Label(glob::Pattern::new(l).unwrap());
+
+        let make_mbr_part = |sys: u8, start: u32, sectors: u32| MBRPartitionEntry {
+            boot: mbrman::BOOT_INACTIVE,
+            first_chs: CHS::empty(),
+            sys,
+            last_chs: CHS::empty(),
+            starting_lba: start,
+            sectors,
+        };
+
+        // Build an MBR disk with a Linux partition, an extended partition
+        // holding two logical partitions, and a FAT32 partition.  Partition 4
+        // is unused.
+        let make_mbr_disk = |sector_size: u32| {
+            let mut disk = make_unformatted_disk();
+            let mut mbr = MBR::new_from(&mut disk, sector_size, [0xff; 4]).unwrap();
+            mbr[1] = make_mbr_part(0x83, 2048, 4096);
+            mbr[2] = make_mbr_part(0x0f, 6144, 20000);
+            mbr[3] = make_mbr_part(0x0c, 26144, 4096);
+            mbr.logical_partitions.push(LogicalPartition {
+                partition: make_mbr_part(0x83, 8192, 2048),
+                absolute_ebr_lba: 6144,
+                ebr_sectors: None,
+                ebr_first_chs: CHS::empty(),
+                ebr_last_chs: None,
+                bootstrap_code: [0; 446],
+            });
+            mbr.logical_partitions.push(LogicalPartition {
+                partition: make_mbr_part(0x82, 12288, 2048),
+                absolute_ebr_lba: 10240,
+                ebr_sectors: Some(2048),
+                ebr_first_chs: CHS::empty(),
+                ebr_last_chs: Some(CHS::empty()),
+                bootstrap_code: [0; 446],
+            });
+            mbr.write_into(&mut disk).unwrap();
+            disk
+        };
+
+        // Compare the index, type GUID, and bounds of the saved partitions.
+        let check = |saved: &SavedPartitions, expected: &[(u32, [u8; 16], u64, u64)]| {
+            let found: Vec<(u32, [u8; 16], u64, u64)> = saved
+                .partitions
+                .iter()
+                .map(|(i, p)| (*i, p.partition_type_guid, p.starting_lba, p.ending_lba))
+                .collect();
+            assert_eq!(found, expected);
+        };
+
+        let linux_filesystem = uuid!("0FC63DAF-8483-4772-8E79-3D69D8477DE4").to_bytes_le();
+        let linux_swap = uuid!("0657FD6D-A4AB-43C4-84E5-0933C84B4F4F").to_bytes_le();
+        let basic_data = uuid!("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7").to_bytes_le();
+
+        // MBR is supported on 4Kn disks, so test both sector sizes.
+        for sector_size in [512u64, 4096] {
+            let mut disk = make_mbr_disk(sector_size as u32);
+
+            // A single primary partition
+            let saved =
+                SavedPartitions::new(&mut disk, sector_size, &[Index(index(1), index(1))]).unwrap();
+            assert!(saved.is_saved());
+            check(&saved, &[(1, linux_filesystem, 2048, 6143)]);
+
+            // Everything from partition 3 on: a FAT32 partition followed by
+            // the two logical partitions.  The extended partition entry
+            // itself is skipped.
+            let saved =
+                SavedPartitions::new(&mut disk, sector_size, &[Index(index(3), None)]).unwrap();
+            assert!(saved.is_saved());
+            check(
+                &saved,
+                &[
+                    (3, basic_data, 26144, 30239),
+                    (5, linux_filesystem, 8192, 10239),
+                    (6, linux_swap, 12288, 14335),
+                ],
+            );
+
+            // Just the logical partitions
+            let saved =
+                SavedPartitions::new(&mut disk, sector_size, &[Index(index(5), index(6))]).unwrap();
+            check(
+                &saved,
+                &[
+                    (5, linux_filesystem, 8192, 10239),
+                    (6, linux_swap, 12288, 14335),
+                ],
+            );
+
+            // Asking to save the extended partition saves nothing, since it
+            // isn't a real partition.
+            let saved =
+                SavedPartitions::new(&mut disk, sector_size, &[Index(index(2), index(2))]).unwrap();
+            assert!(!saved.is_saved());
+
+            // MBR partitions have no labels, so a wildcard label matches
+            // nothing, either alone or alongside an index filter.
+            let saved = SavedPartitions::new(&mut disk, sector_size, &[label("*")]).unwrap();
+            assert!(!saved.is_saved());
+            let saved = SavedPartitions::new(
+                &mut disk,
+                sector_size,
+                &[label("*"), Index(index(1), index(1))],
+            )
+            .unwrap();
+            check(&saved, &[(1, linux_filesystem, 2048, 6143)]);
+
+            // Restoring the translated partitions produces a real GPT with
+            // the same entries.
+            let saved =
+                SavedPartitions::new(&mut disk, sector_size, &[Index(index(1), None)]).unwrap();
+            saved.overwrite(&mut disk).unwrap();
+            let gpt = GPT::find_from(&mut disk).unwrap();
+            assert_partitions_eq(&saved.partitions, &gpt, "restored MBR partitions");
+
+            // A partition running to the end of the disk overlaps the space
+            // the backup GPT needs, so the dry run refuses it.
+            let mut disk = make_unformatted_disk();
+            let disk_sectors = disk.metadata().unwrap().len() / sector_size;
+            let mut mbr = MBR::new_from(&mut disk, sector_size as u32, [0xff; 4]).unwrap();
+            mbr[1] = make_mbr_part(0x83, 2048, disk_sectors as u32 - 2048);
+            mbr.write_into(&mut disk).unwrap();
+            assert_eq!(
+                SavedPartitions::new(&mut disk, sector_size, &[Index(index(1), index(1))])
+                    .unwrap_err()
+                    .to_string(),
+                "failed dry run restoring saved partitions; input partition table may be invalid"
+            );
+
+            // A protective MBR without a usable GPT isn't a real partition
+            // table, so refuse rather than saving a bogus full-disk partition.
+            let mut disk = make_unformatted_disk();
+            gptman::GPT::write_protective_mbr_into(&mut disk, sector_size).unwrap();
+            let err =
+                SavedPartitions::new(&mut disk, sector_size, &[Index(index(1), None)]).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("protective MBR"),
+                "incorrect error: {err:#}"
+            );
+            // Label filters can't match MBR partitions, so they still
+            // succeed and save nothing.
+            let saved = SavedPartitions::new(&mut disk, sector_size, &[label("*i*")]).unwrap();
+            assert!(!saved.is_saved());
+
+            // A logical partition whose EBR sits past 4 GiB.  mbrman before
+            // 0.6.1 computed the EBR byte offset in u32, so the chain walk
+            // wrapped and the logical partition silently went missing.
+            let mut disk = make_unformatted_disk();
+            let ebr = (4 * 1024 * 1024 * 1024 / sector_size + 2048) as u32;
+            let mut mbr = MBR::new_from(&mut disk, sector_size as u32, [0xff; 4]).unwrap();
+            mbr[1] = make_mbr_part(0x83, 2048, 4096);
+            mbr[2] = make_mbr_part(0x0f, ebr, 1_000_000);
+            mbr.logical_partitions.push(LogicalPartition {
+                partition: make_mbr_part(0x83, ebr + 2048, 2048),
+                absolute_ebr_lba: ebr,
+                ebr_sectors: None,
+                ebr_first_chs: CHS::empty(),
+                ebr_last_chs: None,
+                bootstrap_code: [0; 446],
+            });
+            mbr.write_into(&mut disk).unwrap();
+            let saved =
+                SavedPartitions::new(&mut disk, sector_size, &[Index(index(5), index(5))]).unwrap();
+            check(
+                &saved,
+                &[(
+                    5,
+                    linux_filesystem,
+                    u64::from(ebr) + 2048,
+                    u64::from(ebr) + 4095,
+                )],
+            );
+
+            // An EBR chain can number partitions past the 128 entries of
+            // the GPT we create.  Selecting one of those must fail normally
+            // rather than panic in gptman; selecting a partition that fits
+            // still works.
+            let mut disk = make_unformatted_disk();
+            let logicals = 125u32;
+            let mut mbr = MBR::new_from(&mut disk, sector_size as u32, [0xff; 4]).unwrap();
+            mbr[1] = make_mbr_part(0x83, 2048, 4096);
+            mbr[2] = make_mbr_part(0x0f, 8192, logicals * 4096);
+            for n in 0..logicals {
+                let ebr = 8192 + n * 4096;
+                mbr.logical_partitions.push(LogicalPartition {
+                    partition: make_mbr_part(0x83, ebr + 2048, 2048),
+                    absolute_ebr_lba: ebr,
+                    ebr_sectors: if n == 0 { None } else { Some(4096) },
+                    ebr_first_chs: CHS::empty(),
+                    ebr_last_chs: if n == 0 { None } else { Some(CHS::empty()) },
+                    bootstrap_code: [0; 446],
+                });
+            }
+            mbr.write_into(&mut disk).unwrap();
+            let saved =
+                SavedPartitions::new(&mut disk, sector_size, &[Index(index(128), index(128))])
+                    .unwrap();
+            check(
+                &saved,
+                &[(
+                    128,
+                    linux_filesystem,
+                    8192 + 123 * 4096 + 2048,
+                    8192 + 123 * 4096 + 4095,
+                )],
+            );
+            let err =
+                SavedPartitions::new(&mut disk, sector_size, &[Index(index(129), index(129))])
+                    .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("doesn't fit in a GPT with 128 entries"),
+                "incorrect error: {err:#}"
+            );
+
+            // No filters means no partitions to save
+            let saved = SavedPartitions::new(&mut disk, sector_size, &[]).unwrap();
+            assert!(!saved.is_saved());
+        }
     }
 
     fn assert_partitions_eq(expected: &[(u32, GPTPartitionEntry)], found: &GPT, message: &str) {
